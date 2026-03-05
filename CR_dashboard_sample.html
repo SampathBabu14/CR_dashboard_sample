@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>CR Dashboard Editor</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <style>
+    
+    :root{
+      --bg:#f8f9ff;
+      --panel:#ffffff;
+      --border:#e1e4f2;
+      --head:#f6f6ff;
+      --label:#5c5a7a;
+      --text:#1e1b39;
+      --ok:#0a7f2e;
+      --warn:#b86100;
+      --err:#b00020;
+    }
+    *{box-sizing:border-box}
+    body{
+      margin:0;
+      font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,Ubuntu,"Helvetica Neue",Arial,sans-serif;
+      color:var(--text);
+      background:var(--bg);
+    }
+    .header{
+      padding:14px 18px;
+      border-bottom:1px solid var(--border);
+      background:var(--panel);
+      position:sticky;top:0;z-index:2;
+      display:flex;justify-content:space-between;align-items:center;
+    }
+    h1{margin:0;font-size:18px}
+    .container{max-width:1280px;margin:16px auto;padding:0 16px 24px}
+    .toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
+    button{
+      padding:8px 12px;border-radius:6px;border:1px solid #cfd2f2;background:#6b5df6;color:#fff;
+      cursor:pointer;font-size:13px;
+    }
+    button.secondary{background:#eef0ff;color:#232255;border-color:#cfd2f2}
+    button:disabled{opacity:.6;cursor:not-allowed}
+    .status{font-size:12px;color:var(--label)}
+    .status span.badge{display:inline-block;margin-left:6px;padding:2px 6px;border-radius:999px;font-size:11px;border:1px solid #d7d8ef;background:#f6f6ff;color:#3a387c}
+    table{width:100%;border-collapse:collapse;margin-top:10px}
+    th,td{border:1px solid var(--border);padding:6px 8px;font-size:13px;vertical-align:top}
+    th{background:var(--head);color:var(--label);text-align:left;position:sticky;top:54px;z-index:1}
+    tbody tr:nth-child(odd){background:#fafbff}
+    tbody tr.modified{outline:2px solid #ffd666;outline-offset:-1px}
+    input,select,textarea{
+      width:100%;padding:4px 6px;border-radius:4px;border:1px solid #d7d8ef;background:#fafaff;
+      font:inherit;font-size:12px;
+    }
+    textarea{min-height:48px;resize:vertical}
+    .log{
+      margin-top:14px;height:160px;background:#0f1024;color:#cfe2ff;border-radius:8px;padding:8px 10px;overflow:auto;
+      font:12px/1.35 ui-monospace,SFMono-Regular,Consolas,Monaco,Menlo,monospace;border:1px solid #272a58
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1>CR Dashboard Editor</h1>
+    <div class="status">
+      Scratch CSV: <span id="scratchPath">(server-configured)</span>
+      <span class="badge" id="statusBadge">Idle</span>
+    </div>
+  </div>
+
+  <div class="container">
+    <div class="toolbar">
+      <button id="btnReload" class="secondary">Reload from scratch CSV</button>
+      <button id="btnSaveAll">Save All Changes</button>
+      <span style="font-size:12px;color:var(--label);margin-left:8px;">
+        Edits are saved to the shared dashboard CSV; email/CQ scripts will use that file.
+      </span>
+    </div>
+
+    <table id="crTable" aria-label="CR dashboard table">
+      <thead>
+        <tr>
+        <th>Request ID</th>
+        <th>Task ID</th>
+        <th>Headline</th>
+        <th>Project</th>
+        <th>CAPA Crs</th>
+        <th>Owner</th>
+        <th>State</th>
+        <th>Resolution Summary</th>
+        <th>Resolution Code</th>
+        <th>HW Impact</th>
+        <th>SW Impact</th>
+        <th>Related Tasks</th>
+        </tr>
+        <!-- Per-column filter row -->
+        <tr id="filterRow">
+          <th><input data-col="0" placeholder="Filter..." /></th>
+          <th><input data-col="1" placeholder="Filter..." /></th>
+          <th><input data-col="2" placeholder="Filter..." /></th>
+          <th><input data-col="3" placeholder="Filter..." /></th>
+          <th><input data-col="4" placeholder="Filter..." /></th>
+          <th><input data-col="5" placeholder="Filter..." /></th>
+          <th><input data-col="6" placeholder="Filter..." /></th>
+          <th><input data-col="7" placeholder="Filter..." /></th>
+          <th><input data-col="8" placeholder="Filter..." /></th>
+          <th><input data-col="9" placeholder="Filter..." /></th>
+          <th><input data-col="10" placeholder="Filter..." /></th>
+          <th><input data-col="11" placeholder="Filter..." /></th>
+        </tr>
+      </thead>
+      <tbody>
+        <!-- rows filled by JS -->
+      </tbody>
+    </table>
+
+    <div id="log" class="log" aria-live="polite"></div>
+  </div>
+
+  <script>
+    // Set this before sharing the HTML:
+    //   window.DASHBOARD_API_BASE = "http://<YOUR_LAPTOP_IP>:5001"
+    // If not set, defaults to same origin (useful when you serve the HTML from Flask/nginx).
+    window.DASHBOARD_API_BASE = window.DASHBOARD_API_BASE || (window.location.origin || 'http://127.0.0.1:5001');
+    (function(){
+      const $ = (sel)=>document.querySelector(sel);
+      const logEl = $('#log');
+      const badge = $('#statusBadge');
+      const tableBody = $('#crTable tbody');
+
+      let rows = [];        // full row objects from backend
+      let modified = new Set(); // indices of modified rows
+      // Track if any non-summary edit has been made without a valid Resolution Summary
+      let invalidSummaryEdits = false;
+      // Active filter values per column index (0..11)
+      let filters = {};
+
+      function log(msg,type='info'){
+        const ts = new Date().toLocaleTimeString();
+        const color = type==='ok'?'#9df5b1':type==='warn'?'#ffd59a':type==='err'?'#ff9aa3':'#cfe2ff';
+        const line = document.createElement('div');
+        line.style.color = color;
+        line.textContent = '['+ts+'] ' + msg;
+        logEl.appendChild(line);
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+
+      async function apiJson(url, opts){
+        const res = await fetch(url, opts);
+        if(!res.ok){
+          const txt = await res.text().catch(()=>String(res.status));
+          throw new Error('HTTP '+res.status+' '+txt);
+        }
+        return res.json();
+      }
+
+      // check if a given row matches current filters
+      function rowMatchesFilters(row) {
+        const colKeys = [
+          ['id', 'ID'],                          // col 0
+          ['task_id', 'Task ID', 'TaskID'],      // col 1
+          ['Headline', 'headline'],              // col 2
+          ['request_project_name', 'Request Project Name', 'Project'], // col 3
+          ['Capa Crs', 'CAPA Crs', 'CapaCrs'],   // col 4
+          ['Owner', 'User', 'owner', 'user'],    // col 5
+          ['State', 'state'],                    // col 6
+          ['Resolution Summary'],                // col 7
+          ['Resolution Code'],                   // col 8
+          ['HW Impact'],                         // col 9
+          ['SW Impact'],                         // col 10
+          ['Related Tasks'],                     // col 11
+        ];
+
+        for (const [colIndex, filterValue] of Object.entries(filters)) {
+          const fv = filterValue.trim().toLowerCase();
+          if (!fv) continue;
+          const idx = Number(colIndex);
+          const keys = colKeys[idx] || [];
+          let cellTextVal = '';
+
+          for (const k of keys) {
+            if (row[k] != null && row[k] !== '') {
+              cellTextVal = String(row[k]);
+              break;
+            }
+          }
+
+          if (cellTextVal.toLowerCase().indexOf(fv) === -1) {
+            return false;
+          }
+        }
+
+        return true;
+      }
+
+      // render rows with current filters applied
+      function renderTable(){
+        tableBody.innerHTML = '';
+        rows.forEach((row, idx)=>{
+          if (!rowMatchesFilters(row)) {
+            return;
+          }
+
+          const tr = document.createElement('tr');
+          if(modified.has(idx)) tr.classList.add('modified');
+
+          function cellText(key){
+            const td = document.createElement('td');
+            td.textContent = row[key] ?? '';
+            return td;
+          }
+
+          function cellInput(key, multiline=false){
+            const td = document.createElement('td');
+            let inp;
+            if(multiline){
+              inp = document.createElement('textarea');
+            }else{
+              inp = document.createElement('input');
+              inp.type = 'text';
+            }
+            inp.value = row[key] ?? '';
+            inp.addEventListener('input', ()=>{
+              row[key] = inp.value;
+              modified.add(idx);
+              tr.classList.add('modified');
+
+              // If this is NOT the Resolution Summary, and Resolution Summary is empty,
+              // mark that we have invalid summary edits.
+              if (key !== 'Resolution Summary') {
+                const summaryVal = (row['Resolution Summary'] || '').trim();
+                if (summaryVal === '') {
+                  invalidSummaryEdits = true;
+                }
+              }
+            });
+            td.appendChild(inp);
+            return td;
+          }
+
+          function cellResolutionCodeSelect(){
+            const td = document.createElement('td');
+            const sel = document.createElement('select');
+
+            const options = [
+              '', // empty option (blank)
+              'Built for Validation',
+              'Cannot Duplicate',
+              'Completed',
+              'Duplicate',
+              'Fixed',
+              'Implement in Future Revision',
+              'Obsolete',
+              'Ready for Integration',
+              'Rejected',
+              'Tested',
+              'Withdrawn',
+              'Works as Designed',
+            ];
+
+            options.forEach((optVal) => {
+              const opt = document.createElement('option');
+              opt.value = optVal;
+              opt.textContent = optVal === '' ? '' : optVal;
+              sel.appendChild(opt);
+            });
+
+            sel.value = row['Resolution Code'] || '';
+
+            sel.addEventListener('change', () => {
+              row['Resolution Code'] = sel.value;
+              modified.add(idx);
+              tr.classList.add('modified');
+
+              // Changing Resolution Code without a summary should also enforce summary requirement
+              const summaryVal = (row['Resolution Summary'] || '').trim();
+              if (summaryVal === '') {
+                invalidSummaryEdits = true;
+              }
+            });
+
+            td.appendChild(sel);
+            return td;
+          }
+
+          // Column 1: Request ID (CSV header 'id')
+          tr.appendChild(cellText('id') || cellText('ID'));
+
+          // Column 2: Task ID (CSV header 'task_id')
+          tr.appendChild(cellText('task_id') || cellText('Task ID') || cellText('TaskID'));
+
+          // Column 3: Headline (CSV header 'Headline')
+          tr.appendChild(cellText('Headline') || cellText('headline'));
+
+          // Column 4: Project (CSV header 'request_project_name')
+          tr.appendChild(cellText('request_project_name') || cellText('Request Project Name') || cellText('Project'));
+
+          // Column 5: CAPA Crs
+          tr.appendChild(cellText('Capa Crs') || cellText('CAPA Crs') || cellText('CapaCrs'));
+
+          // Column 6: Owner / User
+          tr.appendChild(cellText('Owner') || cellText('User') || cellText('owner') || cellText('user'));
+
+          // Column 7: State
+          tr.appendChild(cellText('State') || cellText('state'));
+
+          // Editable resolution-related fields mapped to your CSV headers:
+          tr.appendChild(cellInput('Resolution Summary', true));
+          // Resolution Code as dropdown
+          tr.appendChild(cellResolutionCodeSelect());
+          tr.appendChild(cellInput('HW Impact'));
+          tr.appendChild(cellInput('SW Impact'));
+          tr.appendChild(cellInput('Related Tasks'));
+
+          tableBody.appendChild(tr);
+        });
+      }
+
+      async function loadRows(){
+        try{
+          badge.textContent = 'Loading...';
+          log('Loading dashboard rows from server ...');
+          modified.clear();
+          const data = await apiJson(window.DASHBOARD_API_BASE + '/api/dashboard_rows');
+          if(!Array.isArray(data)){
+            throw new Error('Expected array of rows');
+          }
+          rows = data;
+          renderTable();
+          badge.textContent = 'Loaded';
+          log('Loaded '+rows.length+' rows','ok');
+        }catch(err){
+          badge.textContent = 'Error';
+          log('Load failed: '+err.message,'err');
+        }
+      }
+
+      function hasMissingSummaryForEditedRows() {
+        // Require Resolution Summary only for rows that have been edited in this session.
+        for (const idx of modified) {
+          const row = rows[idx];
+          if (!row) continue;
+
+          const summary = (row['Resolution Summary'] || '').trim();
+
+          // If summary is missing, but any of these fields are non-empty, treat as invalid
+          if (summary === '') {
+            const otherFields = [
+              'Resolution Code',
+              'HW Impact',
+              'SW Impact',
+              'Related Tasks',
+              'State',
+            ];
+            const hasOther = otherFields.some(f => (row[f] || '').trim() !== '');
+            if (hasOther) {
+              return true;
+            }
+          }
+        }
+        return false;
+      }
+
+      async function saveAll(){
+        try{
+          if(modified.size === 0){
+            log('No changes to save','warn');
+            return;
+          }
+
+          // Enforce Resolution Summary requirement if user edited other details
+          if (hasMissingSummaryForEditedRows()) {
+            alert('Please fill the Resolution Summary to save any changes made.');
+            log('Save blocked: missing Resolution Summary on some edited rows','err');
+            return;
+          }
+
+          badge.textContent = 'Saving...';
+          log('Saving '+modified.size+' modified rows to server ...');
+          // Reset invalidSummaryEdits once we attempt a valid save
+          invalidSummaryEdits = false;
+          const payload = rows; // send full table; backend overwrites CSV
+          const res = await apiJson(window.DASHBOARD_API_BASE + '/api/dashboard_rows', {
+            method:'POST',
+            headers:{'Content-Type':'application/json'},
+            body:JSON.stringify(payload),
+          });
+          if(res.ok === false){
+            throw new Error(res.error || 'Server returned ok=false');
+          }
+          modified.clear();
+          Array.from(tableBody.rows).forEach(tr=>tr.classList.remove('modified'));
+          badge.textContent = 'Saved';
+          log('Dashboard rows saved to scratch CSV','ok');
+        }catch(err){
+          badge.textContent = 'Error';
+          log('Save failed: '+err.message,'err');
+        }
+      }
+
+      $('#btnReload').addEventListener('click', loadRows);
+      $('#btnSaveAll').addEventListener('click', saveAll);
+
+      // wire up filter inputs
+      document.querySelectorAll('#filterRow input').forEach((inp) => {
+        inp.addEventListener('input', () => {
+          const col = inp.getAttribute('data-col');
+          filters[col] = inp.value || '';
+          renderTable();
+        });
+      });
+
+      // initial load
+      loadRows();
+    })();
+  </script>
+</body>
+</html>]]>
